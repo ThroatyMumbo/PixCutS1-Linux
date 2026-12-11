@@ -15,23 +15,19 @@ Workflow:
   ./make_job.py cut_calib.png --border 2.5 --send   # print + cut on hardware
 Then measure each cut square's edges/center and compare to the printed table.
 """
-import argparse
+import argparse, os, sys
 from PIL import Image, ImageDraw
 
-DPI = 300
-PPM = DPI / 25.4                       # px per mm
-W, H = 1200, 2100                      # full media (4x7") @ 300 dpi
+sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+from media import MEDIA_W as W, MEDIA_H as H, px_x, px_y
+
 REF_ALPHA = 110                        # reference layer: printed (gray) but NOT cut (<128)
 
-# fiducial square centres in FULL-MEDIA paper-mm (pixel 0,0 = paper top-left).
+# fiducial square centres in physical mm from the raster top-left.
 # Chosen near the reachable usable-area corners/edges (x in ~5.1..96.5, y ~5.1..177.8)
 # with clearance for the border+overcut, to give long measurement baselines.
 COLS = [15.0, 50.8, 86.0]              # left / centre / right   (X baseline 71.0 mm)
 ROWS = [16.0, 90.0, 166.0]             # top  / centre / bottom  (Y baseline 150.0 mm)
-
-
-def px(v_mm):
-    return v_mm * PPM
 
 
 def build(size_mm, out_png):
@@ -44,22 +40,22 @@ def build(size_mm, out_png):
     # edge rulers: ticks every 10 mm along the top and left, longer every 50 mm
     for x in range(10, 96, 10):
         long = (x % 50 == 0)
-        dr.line([(px(x), px(2)), (px(x), px(2 + (4 if long else 2.5)))], fill=gray, width=2)
+        dr.line([(px_x(x), px_y(2)), (px_x(x), px_y(2 + (4 if long else 2.5)))], fill=gray, width=2)
     for y in range(10, 176, 10):
         long = (y % 50 == 0)
-        dr.line([(px(2), px(y)), (px(2 + (4 if long else 2.5)), px(y))], fill=gray, width=2)
+        dr.line([(px_x(2), px_y(y)), (px_x(2 + (4 if long else 2.5)), px_y(y))], fill=gray, width=2)
     # crosshair at each fiducial centre; arms reach past the cut line into the waste
     arm = size_mm / 2 + 4.0
     for cy in ROWS:
         for cx in COLS:
-            dr.line([(px(cx - arm), px(cy)), (px(cx + arm), px(cy))], fill=gray, width=2)
-            dr.line([(px(cx), px(cy - arm)), (px(cx), px(cy + arm))], fill=gray, width=2)
+            dr.line([(px_x(cx - arm), px_y(cy)), (px_x(cx + arm), px_y(cy))], fill=gray, width=2)
+            dr.line([(px_x(cx), px_y(cy - arm)), (px_x(cx), px_y(cy + arm))], fill=gray, width=2)
 
     # --- fiducial squares LAST (crisp alpha-255 silhouettes -> the cut) ---
     h = size_mm / 2
     for cy in ROWS:
         for cx in COLS:
-            dr.rectangle([px(cx - h), px(cy - h), px(cx + h), px(cy + h)], fill=black)
+            dr.rectangle([px_x(cx - h), px_y(cy - h), px_x(cx + h), px_y(cy + h)], fill=black)
 
     im.save(out_png)
     return im

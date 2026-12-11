@@ -4,12 +4,14 @@ software appears to: cut = alpha silhouette OFFSET OUTWARD by the cut-border
 (Minkowski sum with a disk) -> flattened to polylines. The corner style of that
 offset is configurable (round like the vendor, or miter/bevel).
 
-General purpose: works on any transparent PNG (each opaque blob -> one contour).
+General purpose: works on any transparent PNG (each opaque blob -> one contour, plus
+one more per transparent hole inside it -- holes are cut first, piece outline last).
 Usage: generate_cut.py <in.png> [out.hpgl] [border_mm] [bias_x] [bias_y] [join]
        join = round (default, vendor) | miter | bevel
 """
 import sys, math, numpy as np, cv2
 from shapely.geometry import Polygon, MultiPolygon, Point
+from media import PPM_X, PPM_Y, RASTER_PPM, phys_to_raster_mm
 
 # corner style for the outward offset. "round" (disk Minkowski) is what the vendor
 # software uses; "miter" keeps sharp corners as extended points; "bevel" clips them
@@ -27,7 +29,7 @@ SPAN_DEG   = 45.0    # angle BETWEEN the two tab arms (each SPAN_DEG/2 off the o
 FIT_MARGIN_DEG = 8.0 # each arm must clear the adjacent cut edges by this; tighter vertices skipped
 PARK = (6476, 0)     # device park position
 
-# FULL-MEDIA paper-mm (pixel 0,0 = paper top-left) -> cut units. Solved by matching
+# RASTER-mm (px / RASTER_PPM, pixel 0,0 = raster top-left) -> cut units. Solved by matching
 # the vendor's PRINTED shape positions (calib_print.jpg, 1:1 @300dpi) to its cut
 # (calib_cut.hpgl) over all 16 calibration shapes -> residual 0.05mm mean / 0.21 max.
 # Device native res ~40.52 units/mm; origin baked into the constants (cutY=0 at the
@@ -80,15 +82,19 @@ def main(argv=None):
     if im.shape[2] == 4: alpha = im[:, :, 3]
     else: alpha = cv2.cvtColor(im, cv2.COLOR_BGR2GRAY)  # fallback: non-white = shape
     mask = (alpha > 128).astype(np.uint8)
-    ppm = 300.0 / 25.4   # px per mm (PNG is 300 dpi)
 
-    cnts, _ = cv2.findContours(mask, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_NONE)
+    cnts, hier = cv2.findContours(mask, cv2.RETR_CCOMP, cv2.CHAIN_APPROX_NONE)
+    hier = hier[0] if hier is not None else []
+    MIN_AREA = (0.5*RASTER_PPM)**2             # ignore <0.5mm specks
+    keep = lambda k: cv2.contourArea(cnts[k]) >= MIN_AREA
+    to_mm = lambda k: cnts[k][:, 0, :].astype(float) / (PPM_X, PPM_Y)   # px -> physical paper mm
     polys = []
-    for c in cnts:
-        if cv2.contourArea(c) < (0.5*ppm)**2:  # ignore <0.5mm specks
+    for i in range(len(cnts)):
+        if hier[i][3] != -1 or not keep(i):    # RETR_CCOMP level 2 = holes, taken with their parent
             continue
-        pts_mm = c[:, 0, :].astype(float) / ppm          # px -> full-media paper-mm (x=col,y=row)
-        p = Polygon(pts_mm)
+        holes = [to_mm(j) for j in range(len(cnts))
+                 if hier[j][3] == i and keep(j) and len(cnts[j]) >= 4]
+        p = Polygon(to_mm(i), holes)
         if not p.is_valid: p = p.buffer(0)
         p = p.simplify(PRESIMP_MM)                        # de-staircase silhouette
         off = p.buffer(BORDER_MM, join_style=JOIN, quad_segs=16, mitre_limit=MITRE_LIMIT)  # <-- the core op
@@ -110,11 +116,10 @@ def main(argv=None):
                     return False, bis
         return True, bis
 
-    def best_start(poly, others):
+    def best_start(poly, ring, others):
         # consider only vertices where the tab actually fits; among those, put it in
         # the most open waste (farthest from other shapes). Bulletproof: if NOTHING
         # fits (all corners tight), fall back to the widest waste wedge available.
-        ring = _ring(poly)
         fits = []
         for i in range(len(ring)):
             ok, bis = tab_fits(poly, ring, i)
@@ -127,11 +132,11 @@ def main(argv=None):
             return min((probe.distance(o) for o in others), default=1e9)
         return max(fits, key=clearance)[0]
 
-    def xtab(poly, si):
+    def xtab(poly, ring, si):
         # overcut tab: two arms SPAN_DEG apart, symmetric about the OUTWARD (waste)
         # bisector, so both stay in the waste (never into the sticker). Blade enters
         # one arm -> cuts the loop -> exits the other, severing the start junction twice.
-        ring = _ring(poly); V = ring[si]
+        V = ring[si]
         bis, _ = outward_bisector(poly, ring, si)
         half = math.radians(SPAN_DEG) / 2
         d1, d2 = _rot(bis, half), _rot(bis, -half)
@@ -142,14 +147,19 @@ def main(argv=None):
 
     # emit HPGL-like program
     out = ["IN VER0.1.0 KP42 "]
+    holes = 0
     for j, poly in enumerate(polys):
         others = [polys[k] for k in range(len(polys)) if k != j]
-        cut = [to_cut(x, y, BIAS_X_MM, BIAS_Y_MM) for x, y in xtab(poly, best_start(poly, others))]
-        out.append("U%d,%d " % cut[0] + " ".join("D%d,%d" % p for p in cut))
+        inner = [list(r.coords)[:-1] for r in poly.interiors]
+        holes += len(inner)
+        for ring in inner + [_ring(poly)]:   # holes first, while the piece is still anchored
+            cut = [to_cut(*phys_to_raster_mm(x - BIAS_X_MM, y - BIAS_Y_MM))
+                   for x, y in xtab(poly, ring, best_start(poly, ring, others))]
+            out.append("U%d,%d " % cut[0] + " ".join("D%d,%d" % p for p in cut))
     out.append("U%d,%d  @ " % PARK)
     prog = " ".join(out)
     open(OUT, "w").write(prog)
-    print(f"contours: {len(polys)}   join: {JOIN}   bytes: {len(prog)}   -> {OUT}")
+    print(f"contours: {len(polys)} (+{holes} holes)   join: {JOIN}   bytes: {len(prog)}   -> {OUT}")
 
 if __name__ == "__main__":
     main()

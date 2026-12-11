@@ -42,7 +42,7 @@ def test_fit_to_media_preserves_aspect_ratio():
     alpha = np.array(out)[:, :, 3]
     ys, xs = np.nonzero(alpha)
     bbox_w, bbox_h = xs.max() - xs.min() + 1, ys.max() - ys.min() + 1
-    assert bbox_w / bbox_h == pytest.approx(2.0, rel=0.02)
+    assert (bbox_w / mj.PPM_X) / (bbox_h / mj.PPM_Y) == pytest.approx(2.0, rel=0.02)   # 2:1 on paper
 
 
 def test_fit_to_media_full_media_places_wider_than_usable_area():
@@ -119,12 +119,12 @@ def test_cut_transform_constants_mirror_generate_cut():
 
 
 def test_cut_units_to_px_round_trips_with_to_cut():
-    # paper-mm -> cut units -> px -> mm should return the original within <0.2px
+    # raster-mm -> cut units -> px should return the original within <0.2px
     for x_mm, y_mm in [(10.0, 20.0), (50.0, 90.0), (91.4, 172.7)]:
         cx, cy = g.to_cut(x_mm, y_mm)
         px, py = mj.cut_units_to_px(cx, cy, 0.0, 0.0)
-        assert px == pytest.approx(x_mm * mj.PPM, abs=0.2)
-        assert py == pytest.approx(y_mm * mj.PPM, abs=0.2)
+        assert px == pytest.approx(x_mm * mj.RASTER_PPM, abs=0.2)
+        assert py == pytest.approx(y_mm * mj.RASTER_PPM, abs=0.2)
 
 
 def test_cut_units_to_px_adds_bias_back():
@@ -132,15 +132,21 @@ def test_cut_units_to_px_adds_bias_back():
     cx, cy = g.to_cut(50.0, 90.0)
     px0, py0 = mj.cut_units_to_px(cx, cy, 0.0, 0.0)
     px1, py1 = mj.cut_units_to_px(cx, cy, 0.5, 0.3)
-    assert px1 - px0 == pytest.approx(0.5 * mj.PPM, abs=1e-6)
-    assert py1 - py0 == pytest.approx(0.3 * mj.PPM, abs=1e-6)
+    assert px1 - px0 == pytest.approx(0.5 * mj.PPM_X, abs=1e-6)
+    assert py1 - py0 == pytest.approx(0.3 * mj.PPM_Y, abs=1e-6)
 
 
 # --- module constants -------------------------------------------------------
 
+def test_alert_message_decodes_known_and_unknown_codes():
+    assert mj.alert_message("::8101") == "Ink cartridge is empty. Replace the cartridge and try again."
+    assert mj.alert_message("::9999") == "Printer error (alert 9999)."
+    assert mj.alert_message("") == "Printer error (alert ?)."
+
+
 def test_media_and_combojob_constants():
     assert (mj.MEDIA_W, mj.MEDIA_H) == (1200, 2100)          # 4x7" @ 300dpi
-    assert mj.PPM == pytest.approx(300.0 / 25.4)
+    assert mj.RASTER_PPM == pytest.approx(300.0 / 25.4)
     assert (mj.MEDIA_SIZE, mj.MEDIA_TYPE, mj.JOB_TYPE) == (5013, 2030, 600)
     assert (mj.VID, mj.PID) == (0x302C, 0x3101)
     assert (mj.EP_OUT, mj.EP_IN, mj.IFACE) == (0x06, 0x86, 2)

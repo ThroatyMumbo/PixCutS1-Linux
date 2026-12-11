@@ -1,6 +1,7 @@
 # Local dev crap
 CLAUDE.md
 captures/
+prints/
 .venv/
 .directory
 __pycache__/

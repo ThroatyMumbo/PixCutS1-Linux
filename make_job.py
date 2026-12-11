@@ -36,10 +36,7 @@ import numpy as np
 from PIL import Image, ImageDraw
 
 HERE = os.path.dirname(os.path.abspath(__file__))
-PPM  = 300.0 / 25.4                       # px per mm (media raster is 300 dpi)
-MEDIA_W, MEDIA_H = 1200, 2100             # 4x7" @ 300dpi -- the print raster size
-BLEED_MM = 5.1                            # reachable/usable-area inset: top/left/right
-                                          # have 5.1mm bleed, bottom is 0 (the media edge)
+from media import MEDIA_W, MEDIA_H, RASTER_PPM, PPM_X, PPM_Y, INSET_PX
 JPEG_QUALITY = 90                         # backed out of the vendor's quant table
 
 # combo-job constants (decoded from real captures)
@@ -57,6 +54,14 @@ CUT_AINV = np.linalg.inv(CUT_A)
 BIAS_X_MM, BIAS_Y_MM = 0.0, 0.0
 
 VID, PID, IFACE, EP_OUT, EP_IN = 0x302C, 0x3101, 2, 0x06, 0x86
+STATE_ERROR = "60"
+ALERTS = {"8101": "Ink cartridge is empty. Replace the cartridge and try again."}
+
+
+def alert_message(alerts):
+    """printer-state-alerts ('::8101') -> human-readable reason."""
+    code = (alerts or "").rsplit(":", 1)[-1] or "?"
+    return ALERTS.get(code, f"Printer error (alert {code}).")
 
 # XCF (GIMP) input: template.xcf layout is one "Sticker" layer (artwork -> print + cut)
 # over a "Background" layer (print-only, blank/white by default). We render each named
@@ -143,15 +148,16 @@ def fit_to_media(im_rgba, border_mm, full_media=False):
     cut vector derive from this canvas, so they stay 1:1 concentric."""
     if im_rgba.size == (MEDIA_W, MEDIA_H):
         return im_rgba, False
-    m = int(round((border_mm + 1.0) * PPM))               # keep the outward cut on-sheet
+    mx, my = round((border_mm + 1.0) * PPM_X), round((border_mm + 1.0) * PPM_Y)  # keep the outward cut on-sheet
     if full_media:
-        x0, y0, x1, y1 = m, m, MEDIA_W - m, MEDIA_H - m
+        x0, y0, x1, y1 = mx, my, MEDIA_W - mx, MEDIA_H - my
     else:
-        b = int(round(BLEED_MM * PPM))                    # usable inset; bottom edge = media edge (0)
-        x0, y0, x1, y1 = b + m, b + m, MEDIA_W - b - m, MEDIA_H - m
+        b = INSET_PX                                      # usable inset; bottom edge = media edge (0)
+        x0, y0, x1, y1 = b + mx, b + my, MEDIA_W - b - mx, MEDIA_H - my
     box_w, box_h = x1 - x0, y1 - y0
-    scale = min(box_w / im_rgba.width, box_h / im_rgba.height)
-    new_w, new_h = max(1, round(im_rgba.width*scale)), max(1, round(im_rgba.height*scale))
+    scale = min(box_w / (im_rgba.width * PPM_X), box_h / (im_rgba.height * PPM_Y))  # input px = square on paper
+    new_w = max(1, round(im_rgba.width * scale * PPM_X))
+    new_h = max(1, round(im_rgba.height * scale * PPM_Y))
     art = im_rgba.resize((new_w, new_h), Image.LANCZOS)
     canvas = Image.new("RGBA", (MEDIA_W, MEDIA_H), (0, 0, 0, 0))  # transparent = no ink / outside sticker
     canvas.paste(art, (x0 + (box_w - new_w)//2, y0 + (box_h - new_h)//2))
@@ -201,23 +207,34 @@ def build_cut_hpgl(png_path, border_mm, bias_x, bias_y, join, out_hpgl):
 
 
 def cut_units_to_px(cx, cy, bias_x, bias_y):
-    """Inverse of to_cut (-> full-media paper-mm), add the mechanical bias back so the
-    preview shows the PHYSICAL landing (concentric), then -> px. Round-trips to <0.2px."""
+    """Inverse of to_cut (-> raster-mm) -> px, with the physical-mm mechanical bias added back."""
     xmm, ymm = CUT_AINV @ (np.array([cx, cy], float) - CUT_B)
-    return (xmm + bias_x) * PPM, (ymm + bias_y) * PPM
+    return xmm * RASTER_PPM + bias_x * PPM_X, ymm * RASTER_PPM + bias_y * PPM_Y
+
+
+PREVIEW_SS = 4     # supersample factor for the cut-path overlay
+PREVIEW_PEN = 3    # pen width in output px
 
 
 def render_preview(base_rgb, hpgl, out_png, bias_x, bias_y):
-    """Draw the generated cut path over the print image in red (pen-down = line)."""
-    img = base_rgb.copy()
-    dr = ImageDraw.Draw(img)
-    pen = None  # last point in px
+    """Draw the generated cut path over the print image in red (pen-down = line).
+
+    Supersampled + BOX-averaged, i.e. antialiased. The cut grid is not axis-aligned to
+    the print raster (to_cut carries a slight skew), so a straight single-axis machine
+    move lands a few hundredths of a pixel off vertical; drawn aliased that reads as a
+    1px step halfway down a long edge, which looks like a defect in the cut but is not."""
+    ss = PREVIEW_SS
+    mask = Image.new("L", (base_rgb.width*ss, base_rgb.height*ss), 0)
+    dr = ImageDraw.Draw(mask)
+    pen = None  # last point in supersampled px
     for m in re.finditer(r"([UD])(-?\d+),(-?\d+)", hpgl):
         cmd, cx, cy = m.group(1), int(m.group(2)), int(m.group(3))
-        pt = cut_units_to_px(cx, cy, bias_x, bias_y)
+        pt = tuple(v*ss for v in cut_units_to_px(cx, cy, bias_x, bias_y))
         if cmd == "D" and pen is not None:
-            dr.line([pen, pt], fill=(255, 0, 0), width=3)
+            dr.line([pen, pt], fill=255, width=PREVIEW_PEN*ss)
         pen = pt
+    img = base_rgb.copy()
+    img.paste((255, 0, 0), (0, 0), mask.resize(base_rgb.size, Image.BOX))  # BOX = exact coverage
     img.save(out_png)
 
 
@@ -253,7 +270,11 @@ def send_job(jpeg, hpgl_bytes):
     for _ in range(30):
         st = send_json("get-prop", ["printer-state", "printer-sub-state", "printer-state-alerts"], 1)
         print("  printer-state:", st.get("result"))
-        if st.get("result", [None])[0] == "20": ready = True; break
+        res = st.get("result") or [None]
+        if res[0] == "20": ready = True; break
+        if res[0] == STATE_ERROR:
+            usb.util.release_interface(dev, IFACE)
+            sys.exit(alert_message(res[2] if len(res) > 2 else ""))
         time.sleep(2)
     if not ready:
         usb.util.release_interface(dev, IFACE)
@@ -289,6 +310,9 @@ def send_job(jpeg, hpgl_bytes):
         res = ji.get("result"); r = res[0] if isinstance(res, list) and res and isinstance(res[0], dict) else {}
         print(f"  printer-state={pr}  job-state={r.get('job-state')} sub={r.get('job-sub-state')} "
               f"reason={r.get('job-state-reason')} cut-progress={r.get('cutting-progress')}")
+        if pr[0] == STATE_ERROR or str(r.get("job-state")) == "5":
+            usb.util.release_interface(dev, IFACE)
+            sys.exit(alert_message(pr[2] if len(pr) > 2 else ""))
         if pr[0] == "40": saw_busy = True
         if saw_busy and pr[0] == "20":
             print("\n*** JOB COMPLETE (printer returned to ready) ***"); break
